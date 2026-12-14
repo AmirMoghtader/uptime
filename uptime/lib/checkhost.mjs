@@ -19,9 +19,15 @@
 // [[0,0.10,"No such device or address",null,null]].
 //
 // سقف مصرفِ API مستند نیست، پس کم و مؤدبانه می‌پرسیم: هر اجرا یک بار برای همه
-// (دور اول)، در دورهای بعد فقط برای سایتی که از بیرون پایین بوده، با هم‌زمانیِ
-// محدود. با ۴۲۹ یا پاسخ بی‌معنی، بقیه‌ی همان دور رها می‌شود — هیچ‌وقت ردیفِ
-// ساختگی ثبت نمی‌شود.
+// (دور اول)، در دورهای بعد فقط برای سایتی که از بیرون پایین بوده.
+//
+// IPهای runner گیت‌هاب بین هزاران پروژه مشترک‌اند و check-host گاهی همان
+// اولین درخواست را با ۴۲۹ رد می‌کند (اولین اجرای واقعی، ۲۳ آذر ۱۴۰۵: سه
+// درخواستِ هم‌زمان، هر سه ۴۲۹؛ از runner دیگری همان درخواست ۲۰۰ گرفت). پس
+// درخواست‌ها پشت سر هم و با فاصله فرستاده می‌شوند، نتیجه‌ها بعد از چند ثانیه
+// جمع می‌شوند (معمولاً یک پرسش برای هر سایت)، و با ۴۲۹ یک بار صبر و دوباره —
+// اگر باز ۴۲۹ آمد، بقیه‌ی همان دور رها می‌شود. هیچ‌وقت ردیفِ ساختگی ثبت
+// نمی‌شود: سایتی که جواب نگرفت، آن دور «بدون دادهٔ ایران» است.
 
 import { UP_MIN, UP_MAX } from './common.mjs';
 
@@ -33,16 +39,26 @@ const PREFERRED = ['ir1', 'ir2', 'ir3', 'ir6', 'ir5', 'ir4', 'ir7', 'ir8'];
 const FALLBACK_NODES = ['ir1', 'ir2', 'ir3'].map((n) => `${n}.node.check-host.net`);
 
 export const NODES_PER_CHECK = 3;
-const CONCURRENCY = 3;
 const REQUEST_TIMEOUT_MS = 15_000;
-const FIRST_POLL_MS = 3_000;
-const POLL_EVERY_MS = 2_500;
+/** فاصله‌ی بین دو درخواستِ پشت سر هم به check-host. */
+const SPACING_MS = 1_500;
+/** چقدر بعد از شروع هر بررسی، اولین بار نتیجه را بپرسیم. */
+const FIRST_POLL_MS = 5_000;
+const POLL_EVERY_MS = 3_000;
 /** بیشترین انتظار برای جواب همه‌ی نقاط یک سایت. */
 const PROBE_BUDGET_MS = 30_000;
+/** سقف کل این مرحله در یک دور — دورها سه دقیقه فاصله دارند. */
+const ROUND_BUDGET_MS = 120_000;
+const BACKOFF_MS = 20_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-class RateLimited extends Error {}
+class RateLimited extends Error {
+  constructor(retryAfterMs) {
+    super('HTTP 429');
+    this.retryAfterMs = retryAfterMs;
+  }
+}
 
 async function getJson(path) {
   const controller = new AbortController();
@@ -52,7 +68,10 @@ async function getJson(path) {
       signal: controller.signal,
       headers: { 'user-agent': UA, accept: 'application/json' },
     });
-    if (res.status === 429) throw new RateLimited('HTTP 429');
+    if (res.status === 429) {
+      const sec = Number(res.headers.get('retry-after'));
+      throw new RateLimited(Number.isFinite(sec) && sec > 0 ? Math.min(sec, 30) * 1000 : BACKOFF_MS);
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } finally {
@@ -130,24 +149,27 @@ function summarize(result, nodes) {
   return row;
 }
 
-async function probe(url, nodes) {
+/** شروع یک بررسی؛ شناسه‌ی درخواست را برمی‌گرداند. */
+async function startCheck(url, nodes) {
   const query = [`host=${encodeURIComponent(url)}`, ...nodes.map((n) => `node=${n}`)].join('&');
   const started = await getJson(`/check-http?${query}`);
   const id = started?.request_id;
   if (!started?.ok || typeof id !== 'string' || !/^[a-z0-9]+$/i.test(id)) {
     throw new Error('check-host did not accept the check');
   }
+  return id;
+}
 
-  const deadline = Date.now() + PROBE_BUDGET_MS;
-  await sleep(FIRST_POLL_MS);
-  let result = null;
-  while (true) {
-    result = await getJson(`/check-result/${id}`);
-    const pending = nodes.filter((h) => result?.[h] === null || result?.[h] === undefined);
-    if (!pending.length || Date.now() + POLL_EVERY_MS > deadline) break;
-    await sleep(POLL_EVERY_MS);
+/** یک بار تلاشِ دوباره بعد از ۴۲۹؛ اگر باز ۴۲۹ آمد، همان خطا بالا می‌رود. */
+async function withRetry(fn, log) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!(err instanceof RateLimited)) throw err;
+    log(`iran: check-host said 429; waiting ${Math.round(err.retryAfterMs / 1000)}s and retrying once`);
+    await sleep(err.retryAfterMs);
+    return await fn();
   }
-  return summarize(result, nodes);
 }
 
 /**
@@ -157,35 +179,67 @@ async function probe(url, nodes) {
 export async function probeFromIran(sites, log = console.log) {
   const out = new Map();
   if (!sites.length) return out;
+  const roundEnds = Date.now() + ROUND_BUDGET_MS;
 
   let nodes;
   try {
-    nodes = await pickNodes();
+    nodes = await withRetry(() => pickNodes(), log);
   } catch {
     log('iran: check-host rate-limited before the first probe; skipped this round');
     return out;
   }
   log(`iran: probing ${sites.length} site(s) from ${nodes.map((n) => n.split('.')[0]).join(', ')}`);
 
-  const queue = [...sites];
-  let stopped = false;
-  async function worker() {
-    while (queue.length && !stopped) {
-      const site = queue.shift();
+  // ۱) شروع بررسی‌ها، پشت سر هم و با فاصله.
+  const started = [];
+  for (const site of sites) {
+    if (Date.now() > roundEnds) {
+      log('iran: round budget used up; the remaining sites wait for the next round');
+      break;
+    }
+    try {
+      const id = await withRetry(() => startCheck(site.url, nodes), log);
+      started.push({ site, id, at: Date.now() });
+    } catch (err) {
+      if (err instanceof RateLimited) {
+        log('iran: check-host rate-limited again; the rest of this round is skipped');
+        break;
+      }
+      log(`${site.id.padEnd(14)} iran: ${err?.name === 'AbortError' ? 'timeout' : err?.message ?? err}`);
+    }
+    await sleep(SPACING_MS);
+  }
+
+  // ۲) جمع کردن نتیجه‌ها — معمولاً یک پرسش برای هر سایت کافی است.
+  let pending = started;
+  while (pending.length && Date.now() < roundEnds) {
+    const waiting = [];
+    for (const p of pending) {
+      const age = Date.now() - p.at;
+      if (age < FIRST_POLL_MS) await sleep(FIRST_POLL_MS - age);
+      let result;
       try {
-        const row = await probe(site.url, nodes);
-        if (row) out.set(site.id, row);
-        else log(`${site.id.padEnd(14)} iran: no node answered`);
+        result = await withRetry(() => getJson(`/check-result/${p.id}`), log);
       } catch (err) {
         if (err instanceof RateLimited) {
-          stopped = true;
-          log('iran: check-host rate-limited; the rest of this round is skipped');
-        } else {
-          log(`${site.id.padEnd(14)} iran: ${err?.name === 'AbortError' ? 'timeout' : err?.message ?? err}`);
+          log('iran: check-host rate-limited while collecting; keeping what arrived');
+          return out;
         }
+        log(`${p.site.id.padEnd(14)} iran: ${err?.name === 'AbortError' ? 'timeout' : err?.message ?? err}`);
+        continue;
       }
+      const unanswered = nodes.some((h) => result?.[h] === null || result?.[h] === undefined);
+      if (unanswered && Date.now() - p.at < PROBE_BUDGET_MS) {
+        waiting.push(p);
+      } else {
+        const row = summarize(result, nodes);
+        if (row) out.set(p.site.id, row);
+        else log(`${p.site.id.padEnd(14)} iran: no node answered`);
+      }
+      await sleep(SPACING_MS / 3);
     }
+    pending = waiting;
+    if (pending.length) await sleep(POLL_EVERY_MS);
   }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, sites.length) }, worker));
   return out;
 }

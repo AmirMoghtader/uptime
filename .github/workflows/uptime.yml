@@ -11,6 +11,12 @@ on:
     # همان اجرا حفظ می‌شود.
     - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      checks:
+        description: "چند دور (پیش‌فرض ۵) — برای آزمایش سریع ۱ بزنید"
+        required: false
+        default: "5"
+        type: string
 
 permissions:
   contents: write
@@ -30,7 +36,7 @@ jobs:
       UPTIME_ENDPOINT: ${{ vars.UPTIME_ENDPOINT }}
       UPTIME_TOKEN: ${{ secrets.UPTIME_TOKEN }}
       # پنج بررسی با فاصلهٔ سه دقیقه ≈ ۱۲ دقیقه پوشش در هر اجرا.
-      CHECKS: "5"
+      CHECKS: ${{ inputs.checks || '5' }}
       GAP_SECONDS: "180"
       # بررسیِ «از داخل ایران» با check-host.net (uptime/lib/checkhost.mjs).
       # برای خاموش کردنش، متغیر UPTIME_IRAN را در تنظیمات ریپو off بگذارید.

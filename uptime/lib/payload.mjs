@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import {
   readSites, readIcons, loadChecks, computeUptime, findOutages, avgResponse,
   currentStatus, isMonitored, isUp, WINDOWS, DAY_MS, UPTIME_DIR, MAX_GAP_MS,
-  CHECK_EVERY_MIN,
+  CHECK_EVERY_MIN, loadIran, isIranUp,
 } from './common.mjs';
 
 const NOW = Date.now();
@@ -45,7 +45,7 @@ const icons = readIcons();
  * علاوه بر درصد، جزئیات همان روز هم می‌آید تا با کلیک روی یک میله در پنل،
  * بشود دید آن روز دقیقاً چه گذشته — بدون اینکه پنل لازم باشد چیزی حساب کند.
  */
-function dayBars(checks) {
+function dayBars(checks, iranRows) {
   const today = tehranDayStart(NOW);
   const bars = [];
 
@@ -73,7 +73,7 @@ function dayBars(checks) {
       // چند دقیقه از آن روز پایین بوده — «۹۹٫۲٪» به‌تنهایی حس مدت نمی‌دهد
       downMs: u.coveredMs - u.upMs,
       coverPct: Math.round((u.coveredMs / (to - from)) * 100),
-      outages: findOutages(inDay, to).slice(0, 6).map(outagePayload),
+      outages: findOutages(inDay, to).slice(0, 6).map((o) => outagePayload(o, iranRows)),
     });
   }
   return bars;
@@ -99,8 +99,15 @@ function series(checks) {
 /**
  * یک قطعی، با هر چیزی که برای فهمیدنش لازم است: از کِی تا کِی، چند بررسی
  * ناموفق، و دقیقاً چه کدی — با تعداد تکرار هر کد.
+ *
+ * `iran`: همان مدت از داخل ایران چه دیده شد — 'up' یعنی فقط از بیرون قطع بود
+ * (مسیر بین‌المللی)، 'down' یعنی از داخل ایران هم، 'mixed' یعنی بخشی از مدت،
+ * و null یعنی در آن بازه بررسیِ داخل ایران نداریم.
  */
-function outagePayload(o) {
+function outagePayload(o, iranRows = []) {
+  const end = o.endMs ?? NOW;
+  const inside = iranRows.filter((r) => r.at >= o.startMs && r.at < end);
+  const ups = inside.filter(isIranUp).length;
   return {
     start: new Date(o.startMs).toISOString(),
     end: o.endMs ? new Date(o.endMs).toISOString() : null,
@@ -108,10 +115,40 @@ function outagePayload(o) {
     ongoing: o.ongoing,
     failedChecks: o.checks,
     codes: o.codes.map((c) => ({ code: c.code, n: c.n })),
+    iran: !inside.length ? null : ups === inside.length ? 'up' : ups === 0 ? 'down' : 'mixed',
+  };
+}
+
+/**
+ * وضعیت «از داخل ایران» برای کارت سایت: آخرین بررسی و شمارِ ۲۴ ساعت و ۷ روز.
+ *
+ * عمداً درصد نیست: این بررسی هر اجرا یک بار است (به‌علاوه‌ی دورهایی که سایت از
+ * بیرون پایین بوده)، پس فاصله‌هایش نامنظم است و درصدِ زمان‌محورِ computeUptime
+ * رویش معنا ندارد. «چند بررسی از چندتا بالا» همان چیزی است که واقعاً داریم.
+ */
+function iranPayload(rows) {
+  if (!rows.length) return null;
+  const last = rows[rows.length - 1];
+  const day = rows.filter((r) => r.at >= NOW - DAY_MS);
+  const count = (list) => ({ checks: list.length, up: list.filter(isIranUp).length });
+  const upDay = day.filter((r) => isIranUp(r) && typeof r.ms === 'number');
+  return {
+    state: isIranUp(last) ? 'up' : 'down',
+    lastCheck: last.t,
+    nodesUp: last.up,
+    nodes: last.n,
+    ms: typeof last.ms === 'number' ? last.ms : null,
+    error: last.e ?? null,
+    d1: count(day),
+    d7: count(rows),
+    avgMs: upDay.length ? Math.round(upDay.reduce((s, r) => s + r.ms, 0) / upDay.length) : null,
   };
 }
 
 function sitePayload(site) {
+  const iranRows = loadIran(site.id, NOW - 30 * DAY_MS, NOW);
+  const iran = iranPayload(iranRows.filter((r) => r.at >= NOW - 7 * DAY_MS));
+
   if (!isMonitored(site)) {
     return {
       id: site.id,
@@ -121,6 +158,8 @@ function sitePayload(site) {
       monitored: false,
       note: site.note ?? null,
       checks: 0,
+      // از بیرون رصد نمی‌شود، ولی از داخل ایران شاید — همین را نشان بده.
+      iran,
     };
   }
 
@@ -163,9 +202,10 @@ function sitePayload(site) {
     basis,
     avgMs: avgResponse(day),
     avg7dMs: avgResponse(all.filter((c) => c.at >= NOW - 7 * DAY_MS)),
-    days: dayBars(all),
+    days: dayBars(all, iranRows),
     series: series(day),
-    outages: findOutages(all, NOW).slice(0, 20).map(outagePayload),
+    outages: findOutages(all, NOW).slice(0, 20).map((o) => outagePayload(o, iranRows)),
+    iran,
   };
 }
 

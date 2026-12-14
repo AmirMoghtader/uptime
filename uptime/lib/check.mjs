@@ -7,6 +7,7 @@ import {
   readSites, dayKey, dayFile, readDay, listDayKeys, isMonitored,
   DATA_DIR, TIMEOUT_MS, RETENTION_DAYS, DAY_MS, isUp,
 } from './common.mjs';
+import { probeFromIran } from './checkhost.mjs';
 
 const UA = 'OnwebsUptimeBot/1.0 (+https://github.com/onwebs/uptime)';
 
@@ -67,7 +68,7 @@ function describe(err) {
   return String(cause?.code || cause?.message || err?.message || 'error').slice(0, 120);
 }
 
-function appendResults(results) {
+function appendResults(results, iranRows) {
   mkdirSync(DATA_DIR, { recursive: true });
   const key = dayKey();
   const day = readDay(key) ?? { date: key, checks: {} };
@@ -77,6 +78,12 @@ function appendResults(results) {
   for (const { id, result } of results) {
     (day.checks[id] ??= []).push(result);
   }
+  // نمای داخل ایران جدا از `checks` می‌ماند: محاسبه‌ی آپتایم، گزارش هفتگی و
+  // داشبورد فقط `checks` را می‌خوانند و این کلید رویشان اثری ندارد.
+  if (iranRows.length) {
+    day.iran ??= {};
+    for (const { id, row } of iranRows) (day.iran[id] ??= []).push(row);
+  }
 
   writeFileSync(dayFile(key), format(day));
   return key;
@@ -84,12 +91,15 @@ function appendResults(results) {
 
 /** هر بررسی در یک خط — دیف گیت را خوانا نگه می‌دارد و فایل را کوچک. */
 function format(day) {
-  const ids = Object.keys(day.checks);
-  const body = ids.map((id) => {
-    const rows = day.checks[id].map((c) => `      ${JSON.stringify(c)}`).join(',\n');
+  const block = (map) => Object.keys(map).map((id) => {
+    const rows = map[id].map((c) => `      ${JSON.stringify(c)}`).join(',\n');
     return `    "${id}": [\n${rows}\n    ]`;
   }).join(',\n');
-  return `{\n  "date": "${day.date}",\n  "checks": {\n${body}\n  }\n}\n`;
+  let out = `{\n  "date": "${day.date}",\n  "checks": {\n${block(day.checks)}\n  }`;
+  if (day.iran && Object.keys(day.iran).length) {
+    out += `,\n  "iran": {\n${block(day.iran)}\n  }`;
+  }
+  return `${out}\n}\n`;
 }
 
 function prune() {
@@ -118,6 +128,30 @@ for (const { site, result } of results) {
   console.log(`${site.id.padEnd(12)} ${state.padEnd(5)} s=${result.s} ms=${result.ms}${result.e ? ` e=${result.e}` : ''}`);
 }
 
-const key = appendResults(results);
+// ── از داخل ایران (check-host.net) ──
+//
+// دور اول هر اجرا: همه‌ی سایت‌ها، رصدنشده‌ها هم — بعضی فقط از داخل ایران باز
+// می‌شوند. دورهای بعد: فقط سایتی که از بیرون پایین بود، تا معلوم شود قطعیِ
+// واقعی است یا فقط مسیر بین‌المللی. با UPTIME_IRAN=off خاموش می‌شود.
+const ROUND = Number.parseInt(process.env.ROUND ?? '1', 10) || 1;
+const iranOn = (process.env.UPTIME_IRAN ?? '').trim().toLowerCase() !== 'off';
+const toProbe = !iranOn
+  ? []
+  : ROUND === 1
+    ? all
+    : results.filter((r) => !isUp(r.result)).map((r) => r.site);
+
+const iran = await probeFromIran(toProbe);
+const iranRows = [];
+for (const site of toProbe) {
+  const row = iran.get(site.id);
+  if (!row) continue;
+  iranRows.push({ id: site.id, row: { t, ...row } });
+  console.log(
+    `${site.id.padEnd(12)} iran  ${row.up}/${row.n} up${row.ms !== undefined ? ` ms=${row.ms}` : ''}${row.e ? ` e=${row.e}` : ''}`,
+  );
+}
+
+const key = appendResults(results, iranRows);
 prune();
 console.log(`Recorded in uptime/data/${key}.json`);

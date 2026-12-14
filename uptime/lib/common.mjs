@@ -143,6 +143,32 @@ export function loadChecks(siteId, sinceMs, untilMs = Date.now()) {
   return out.sort((a, b) => a.at - b.at);
 }
 
+/**
+ * بررسی‌های «از داخل ایران» یک سایت (کلید `iran` فایل روز؛ check.mjs و
+ * checkhost.mjs). هر ردیف: { t, up, n, ms?, e? } — `up` از `n` نقطه‌ی ایران
+ * سایت را بالا دیده‌اند.
+ */
+export function loadIran(siteId, sinceMs, untilMs = Date.now()) {
+  const from = dayKey(new Date(sinceMs - DAY_MS));
+  const to = dayKey(new Date(untilMs));
+  const out = [];
+  for (const key of listDayKeys()) {
+    if (key < from || key > to) continue;
+    const day = readDay(key);
+    for (const r of day?.iran?.[siteId] ?? []) {
+      const at = Date.parse(r.t);
+      if (Number.isNaN(at) || at < sinceMs || at > untilMs) continue;
+      out.push({ ...r, at });
+    }
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+
+/** از داخل ایران «بالا» = دست‌کم یک نقطه کد ۲۰۰ تا ۳۹۹ گرفته باشد. */
+export function isIranUp(row) {
+  return typeof row?.up === 'number' && row.up > 0;
+}
+
 // ── محاسبه ─────────────────────────────────────────────────────────────────
 
 export function isUp(check) {

@@ -32,6 +32,9 @@ jobs:
       # پنج بررسی با فاصلهٔ سه دقیقه ≈ ۱۲ دقیقه پوشش در هر اجرا.
       CHECKS: "5"
       GAP_SECONDS: "180"
+      # بررسیِ «از داخل ایران» با check-host.net (uptime/lib/checkhost.mjs).
+      # برای خاموش کردنش، متغیر UPTIME_IRAN را در تنظیمات ریپو off بگذارید.
+      UPTIME_IRAN: ${{ vars.UPTIME_IRAN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,7 +65,9 @@ jobs:
           set +e
           for i in $(seq 1 "$CHECKS"); do
             echo "── round $i of $CHECKS ──"
-            node uptime/lib/check.mjs   || echo "round $i: check failed"
+            # ROUND: دور اول همه‌ی سایت‌ها از داخل ایران هم بررسی می‌شوند؛
+            # دورهای بعد فقط سایتی که از بیرون پایین بوده.
+            ROUND="$i" node uptime/lib/check.mjs || echo "round $i: check failed"
             node uptime/lib/payload.mjs || echo "round $i: payload failed"
             if [ "$i" -lt "$CHECKS" ]; then sleep "$GAP_SECONDS"; fi
           done

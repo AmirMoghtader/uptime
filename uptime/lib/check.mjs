@@ -5,7 +5,7 @@
 import { mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs';
 import {
   readSites, dayKey, dayFile, readDay, listDayKeys, isMonitored,
-  DATA_DIR, TIMEOUT_MS, RETENTION_DAYS, DAY_MS, isUp,
+  DATA_DIR, TIMEOUT_MS, RETENTION_DAYS, DAY_MS, isUp, loadIran,
 } from './common.mjs';
 import { probeFromIran } from './checkhost.mjs';
 
@@ -130,16 +130,31 @@ for (const { site, result } of results) {
 
 // ── از داخل ایران (check-host.net) ──
 //
-// دور اول هر اجرا: همه‌ی سایت‌ها، رصدنشده‌ها هم — بعضی فقط از داخل ایران باز
-// می‌شوند. دورهای بعد: فقط سایتی که از بیرون پایین بود، تا معلوم شود قطعیِ
-// واقعی است یا فقط مسیر بین‌المللی. با UPTIME_IRAN=off خاموش می‌شود.
-const ROUND = Number.parseInt(process.env.ROUND ?? '1', 10) || 1;
+// هر دور فقط چند سایت، نوبتی (check-host روی IP مشترک گیت‌هاب تقریباً یک
+// درخواست در هر ۲۰ ثانیه می‌پذیرد؛ checkhost.mjs):
+//   ۱) سایتی که همین حالا از بیرون پایین است — جوابِ «قطعیِ واقعی یا فقط
+//      مسیر بین‌المللی؟» همین لحظه لازم است؛
+//   ۲) بعد، سایتی که بیشتر از همه از آخرین بررسیِ ایرانش گذشته — رصدنشده‌ها
+//      هم، چون بعضی فقط از داخل ایران باز می‌شوند.
+// با UPTIME_IRAN=off خاموش می‌شود؛ UPTIME_IRAN_PER_ROUND تعداد هر دور است.
 const iranOn = (process.env.UPTIME_IRAN ?? '').trim().toLowerCase() !== 'off';
-const toProbe = !iranOn
-  ? []
-  : ROUND === 1
-    ? all
-    : results.filter((r) => !isUp(r.result)).map((r) => r.site);
+const PER_ROUND = Math.max(1, Number.parseInt(process.env.UPTIME_IRAN_PER_ROUND ?? '3', 10) || 3);
+/** سقف وقتی سایت‌های زیادی با هم از بیرون پایین‌اند (مثلاً مشکلِ شبکه‌ی خود runner). */
+const MAX_PER_ROUND = 6;
+
+function iranTurns() {
+  if (!iranOn) return [];
+  const downIds = new Set(results.filter((r) => !isUp(r.result)).map((r) => r.id));
+  const lastAt = (id) => loadIran(id, Date.now() - 2 * DAY_MS).at(-1)?.at ?? 0;
+  const down = all.filter((s) => downIds.has(s.id));
+  const rest = all
+    .filter((s) => !downIds.has(s.id))
+    .map((s) => ({ s, at: lastAt(s.id) }))
+    .sort((a, b) => a.at - b.at)
+    .map((x) => x.s);
+  return [...down, ...rest].slice(0, Math.min(MAX_PER_ROUND, Math.max(PER_ROUND, down.length)));
+}
+const toProbe = iranTurns();
 
 const iran = await probeFromIran(toProbe);
 const iranRows = [];

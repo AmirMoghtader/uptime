@@ -71,9 +71,8 @@ jobs:
           set +e
           for i in $(seq 1 "$CHECKS"); do
             echo "── round $i of $CHECKS ──"
-            # ROUND: دور اول همه‌ی سایت‌ها از داخل ایران هم بررسی می‌شوند؛
-            # دورهای بعد فقط سایتی که از بیرون پایین بوده.
-            ROUND="$i" node uptime/lib/check.mjs || echo "round $i: check failed"
+            # هر دور چند سایت هم از داخل ایران بررسی می‌شوند، نوبتی (check.mjs).
+            node uptime/lib/check.mjs   || echo "round $i: check failed"
             node uptime/lib/payload.mjs || echo "round $i: payload failed"
             if [ "$i" -lt "$CHECKS" ]; then sleep "$GAP_SECONDS"; fi
           done
